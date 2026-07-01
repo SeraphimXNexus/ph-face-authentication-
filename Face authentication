@@ -1,0 +1,246 @@
+"""
+Face Authentication Module v1
+Provides secure face recognition and authentication capabilities
+"""
+
+import cv2
+import numpy as np
+from typing import Tuple, Optional, Dict
+import logging
+from datetime import datetime
+from pathlib import Path
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+class FaceAuthenticator:
+    """
+    Secure face authentication system using OpenCV and face recognition.
+    Supports enrollment, verification, and authentication workflows.
+    """
+
+    def __init__(self, model_path: str = "models/face_recognition_model.xml"):
+        """
+        Initialize the face authenticator.
+        
+        Args:
+            model_path: Path to the pre-trained face detection model
+        """
+        self.face_cascade = cv2.CascadeClassifier(
+            cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        )
+        self.face_recognizer = cv2.face.LBPHFaceRecognizer_create()
+        self.model_path = model_path
+        self.enrolled_faces: Dict[int, str] = {}
+        self.confidence_threshold = 0.6
+        logger.info("FaceAuthenticator initialized")
+
+    def detect_faces(self, image: np.ndarray) -> list:
+        """
+        Detect faces in an image.
+        
+        Args:
+            image: Input image (BGR format)
+            
+        Returns:
+            List of face rectangles (x, y, w, h)
+        """
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        faces = self.face_cascade.detectMultiScale(
+            gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30)
+        )
+        logger.info(f"Detected {len(faces)} face(s)")
+        return faces
+
+    def extract_face_roi(
+        self, image: np.ndarray, face_rect: Tuple[int, int, int, int]
+    ) -> np.ndarray:
+        """
+        Extract Region of Interest (ROI) for a detected face.
+        
+        Args:
+            image: Input image
+            face_rect: Face rectangle (x, y, w, h)
+            
+        Returns:
+            Extracted face ROI
+        """
+        x, y, w, h = face_rect
+        roi = image[y : y + h, x : x + w]
+        return cv2.resize(roi, (200, 200))
+
+    def enroll_face(self, user_id: int, image_path: str) -> bool:
+        """
+        Enroll a new face for a user.
+        
+        Args:
+            user_id: Unique user identifier
+            image_path: Path to enrollment image
+            
+        Returns:
+            True if enrollment successful, False otherwise
+        """
+        try:
+            image = cv2.imread(image_path)
+            if image is None:
+                logger.error(f"Failed to read image: {image_path}")
+                return False
+
+            faces = self.detect_faces(image)
+            if len(faces) == 0:
+                logger.warning("No faces detected in enrollment image")
+                return False
+
+            if len(faces) > 1:
+                logger.warning("Multiple faces detected, using largest")
+                faces = [max(faces, key=lambda f: f[2] * f[3])]
+
+            self.enrolled_faces[user_id] = image_path
+            logger.info(f"Face enrolled for user {user_id}")
+            return True
+
+        except Exception as e:
+            logger.error(f"Enrollment error: {str(e)}")
+            return False
+
+    def verify_face(self, image_path: str, user_id: int) -> Tuple[bool, float]:
+        """
+        Verify if a face matches an enrolled user.
+        
+        Args:
+            image_path: Path to verification image
+            user_id: User to verify against
+            
+        Returns:
+            Tuple of (is_match, confidence_score)
+        """
+        try:
+            if user_id not in self.enrolled_faces:
+                logger.error(f"User {user_id} not enrolled")
+                return False, 0.0
+
+            # Load images
+            enrolled_image = cv2.imread(self.enrolled_faces[user_id])
+            verify_image = cv2.imread(image_path)
+
+            if enrolled_image is None or verify_image is None:
+                logger.error("Failed to read images")
+                return False, 0.0
+
+            # Detect and extract faces
+            enrolled_faces = self.detect_faces(enrolled_image)
+            verify_faces = self.detect_faces(verify_image)
+
+            if len(enrolled_faces) == 0 or len(verify_faces) == 0:
+                logger.warning("No faces detected in verification")
+                return False, 0.0
+
+            # Get face ROIs
+            enrolled_roi = self.extract_face_roi(enrolled_image, enrolled_faces[0])
+            verify_roi = self.extract_face_roi(verify_image, verify_faces[0])
+
+            # Compare faces using histogram
+            hist1 = cv2.calcHist([enrolled_roi], [0], None, [256], [0, 256])
+            hist2 = cv2.calcHist([verify_roi], [0], None, [256], [0, 256])
+
+            similarity = cv2.compareHist(hist1, hist2, cv2.HISTCMP_BHATTACHARYYA)
+            confidence = 1.0 - similarity
+
+            is_match = confidence >= self.confidence_threshold
+            logger.info(f"Verification result: {is_match} (confidence: {confidence:.2f})")
+
+            return is_match, confidence
+
+        except Exception as e:
+            logger.error(f"Verification error: {str(e)}")
+            return False, 0.0
+
+    def authenticate_webcam(self, user_id: int, timeout: int = 10) -> bool:
+        """
+        Authenticate a user using webcam input.
+        
+        Args:
+            user_id: User to authenticate
+            timeout: Time limit in seconds
+            
+        Returns:
+            True if authentication successful
+        """
+        if user_id not in self.enrolled_faces:
+            logger.error(f"User {user_id} not enrolled")
+            return False
+
+        cap = cv2.VideoCapture(0)
+        start_time = datetime.now()
+
+        try:
+            while True:
+                ret, frame = cap.read()
+                if not ret:
+                    logger.error("Failed to capture frame")
+                    break
+
+                faces = self.detect_faces(frame)
+
+                # Draw rectangles around detected faces
+                for x, y, w, h in faces:
+                    cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
+
+                cv2.imshow("Face Authentication", frame)
+
+                # Check timeout
+                elapsed = (datetime.now() - start_time).total_seconds()
+                if elapsed > timeout:
+                    logger.warning("Authentication timeout")
+                    break
+
+                # Press 'c' to capture and authenticate
+                if cv2.waitKey(1) & 0xFF == ord("c"):
+                    if len(faces) > 0:
+                        # Save temporary frame
+                        temp_path = "/tmp/temp_auth.jpg"
+                        cv2.imwrite(temp_path, frame)
+
+                        # Verify
+                        is_match, confidence = self.verify_face(temp_path, user_id)
+                        if is_match:
+                            logger.info(f"Authentication successful for user {user_id}")
+                            return True
+                        else:
+                            logger.warning("Authentication failed")
+
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    break
+
+        finally:
+            cap.release()
+            cv2.destroyAllWindows()
+
+        return False
+
+    def get_stats(self) -> Dict:
+        """Get authentication system statistics."""
+        return {
+            "enrolled_users": len(self.enrolled_faces),
+            "confidence_threshold": self.confidence_threshold,
+            "model_path": self.model_path,
+            "timestamp": datetime.now().isoformat(),
+        }
+
+
+# Example usage
+if __name__ == "__main__":
+    authenticator = FaceAuthenticator()
+
+    # Enroll a user
+    print("Enrolling user...")
+    authenticator.enroll_face(1, "path/to/enrollment/image.jpg")
+
+    # Verify face
+    print("Verifying face...")
+    is_match, confidence = authenticator.verify_face("path/to/verify/image.jpg", 1)
+    print(f"Match: {is_match}, Confidence: {confidence:.2f}")
+
+    # Get stats
+    print(f"Stats: {authenticator.get_stats()}")
